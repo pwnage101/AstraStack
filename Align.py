@@ -86,7 +86,7 @@ class Align:
             # Load Reference
             assert g.ui.video is not None
             ref = g.ui.video.getFrame(g.ui.video.frames[int(g.reference)], fastestDemosaic=True)
-            ref = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
+            ref = Video.alignImage(ref)
             refOrig = ref
             
             # Dilate 
@@ -250,7 +250,8 @@ def align(frames: list[int],
     for c, frame in enumerate(frames):
         try:
             # Load Frame
-            movOrig = mov = cv2.cvtColor(video.getFrame(frame, fastestDemosaic=True), cv2.COLOR_BGR2GRAY)
+            image = video.getFrame(index=frame, fastestDemosaic=True)
+            movOrig = mov = Video.alignImage(image)
 
             # Dilate
             if(gCopy.dilate):

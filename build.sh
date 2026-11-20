@@ -21,6 +21,9 @@ if [[ "$OSTYPE" == "linux-gnu" ]]; then
                            --hidden-import "importlib" \
                            --hidden-import "rawpy" \
                            --hidden-import "av" \
+                           --hidden-import "colour" \
+                           --hidden-import "png" \
+                           --collect-data "colour" \
                            --exclude-module "gi.repository.Gst" \
                            --exclude-module "$EXCLUDE_SSL" \
                            --strip \
@@ -69,6 +72,9 @@ elif [[ "$OSTYPE" == "msys" ]]; then
                 --hidden-import "importlib" \
                 --hidden-import "rawpy" \
                 --hidden-import "av" \
+                --hidden-import "colour" \
+                --hidden-import "png" \
+                --collect-data "colour" \
                 --exclude-module "FixTk" \
                 --exclude-module "tcl" \
                 --exclude-module "tk" \

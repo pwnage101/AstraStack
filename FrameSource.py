@@ -4,13 +4,18 @@ cv2 = lazy("cv2")
 np = lazy("numpy")
 rawpy = lazy("rawpy")
 av = lazy("av")
+pypng = lazy("png")
 import dataclasses
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+import struct
+import warnings
+from dataclasses import dataclass
 from functools import cached_property
-from typing import NamedTuple, override
+from typing import Any, NamedTuple, override
 from natsort import natsorted, ns
+import ColorSpace
 from Constants import (
     AUTO,
     LIBRAW_EXTENSIONS,
@@ -20,6 +25,66 @@ from Constants import (
     DemosaicParams,
     MosaicPattern,
 )
+
+@dataclass(frozen=True)
+class LinearizeParams:
+    """What a source still has to undo after reading a frame to get linear 0-1 working data. Private to this module."""
+    transfer: ColorSpace.Transfer | None = None  # ("H273", 1)
+    bayerPattern: MosaicPattern | None = None  # MosaicPattern.RGGB, as the file states it
+    # black level for each output channel (1-tuple for grayscale, 3-tuple for RGB).
+    blackLevel: tuple[float] | tuple[float, float, float] | None = None
+    whiteLevel: float | None = None  # 16383.0
+    # What the source multiplied the sensor data by before demosaicing (as-shot white balance, and LibRaw's scale
+    # to 16 bits), one per channel (RGB); (125.2, 64.1, 108.4)
+    asShotMultipliers: tuple[float, float, float] | None = None
+    # The D65 reference multipliers, normalized to green; the sensor data is rebalanced to them after demosaicing
+    daylightMultipliers: tuple[float, float, float] | None = None  # (2.17, 1.0, 1.49)
+
+class StoredFrame(NamedTuple):
+    """A frame as stored, and how to linearize it."""
+    image: np.ndarray
+    linearizeParams: LinearizeParams
+    workingSpace: ColorSpace.WorkingSpace
+
+class Frame(NamedTuple):
+    """A frame as working data."""
+    image: np.ndarray  # Linear 0-1 float32 BGR
+    mismatch: bool  # Whether the frame is described differently from the source's first, which it is linearized like
+
+def linearize(img: np.ndarray, linearizeParams: LinearizeParams) -> np.ndarray:
+    """Converts stored image values to linear 0-1 working data.
+
+    Args:
+        img: The stored (integer, or float for FITS) image, gray or with 3 channels (BGR).
+        linearizeParams: How the values are encoded.
+
+    Returns:
+        The linear float32 image. Sensor data has its black level mapped to 0 and its white level to 1 per channel,
+        unclipped: noise below black stays negative. Sensor data with multipliers stays balanced as shot, or is
+        balanced to the D65 reference when the daylight multipliers are given.
+    """
+    if(linearizeParams.whiteLevel is not None):
+        black = (
+            np.float32(0)
+            if linearizeParams.blackLevel is None
+            else np.array(linearizeParams.blackLevel[::-1], dtype=np.float32)
+        )
+        if(img.ndim == 2):
+            black = np.float32(np.mean(black))
+        img = img.astype(np.float32)
+        if(linearizeParams.asShotMultipliers is None):
+            return ((img - black)/(np.float32(linearizeParams.whiteLevel) - black)).astype(np.float32)
+        # The image is in the as-shot balance: its black and white levels carry each channel's multiplier
+        multipliers = np.array(linearizeParams.asShotMultipliers[::-1], dtype=np.float32)
+        asShot = multipliers/multipliers[1]
+        linear = (img/multipliers[1] - black*asShot)/(np.float32(linearizeParams.whiteLevel) - black)
+        if(linearizeParams.daylightMultipliers is not None):
+            daylight = np.array(linearizeParams.daylightMultipliers[::-1], dtype=np.float32)
+            linear = linear*(daylight/asShot)
+        return linear.astype(np.float32)
+    if(np.issubdtype(img.dtype, np.floating)):
+        return ColorSpace.transferToLinear(x=img.astype(np.float32), transfer=linearizeParams.transfer)
+    return ColorSpace.linearizeInteger(img=img, transfer=linearizeParams.transfer)
 
 class FrameSource(ABC):
     """A sequence of frames stored in one or more files, addressed by integer index.
@@ -40,6 +105,14 @@ class FrameSource(ABC):
     # The demosaic params to actually send to the demosaicing library. None to disable demosaicing.
     demosaicParams: DemosaicParams | None = None
 
+    @dataclass(frozen=True)
+    class FrameFacts:
+        """Hints about the inputs derived from one frame. Every frame is linearized like the first one, so the
+        images of a sequence that are tagged differently are all linearized alike.
+        """
+        linearizeParams: LinearizeParams
+        workingSpace: ColorSpace.WorkingSpace
+
     @classmethod
     def open(cls, path: str | list[str]) -> FrameSource:
         """Opens the chosen file or files as the one kind of source that can open them.
@@ -56,7 +129,7 @@ class FrameSource(ABC):
         """
         if(len(path) == 0):
             raise ValueError("No file was chosen.")
-        for source in (CameraRawSource, ImageSequenceSource):
+        for source in (CameraRawSource, FitsSource, ImageSequenceSource):
             if(source.canOpen(path)):
                 return source(path)
         if(isinstance(path, str) and VideoSource.canOpen(path)):
@@ -95,20 +168,6 @@ class FrameSource(ABC):
         """
 
     @abstractmethod
-    def readFrame(self, index: int, fastestDemosaic: bool = False) -> np.ndarray | None:
-        """Reads one frame as BGR, demosaiced as the source's demosaic params say.
-
-        Args:
-            index: The frame's index.
-            fastestDemosaic:
-                If True, demosaic with the fastest algorithm instead of the one set on ``self.demosaicParams``.
-
-        Returns:
-            The frame in BGR order at its stored depth (uint8 or uint16), or None if the source
-            has no readable frame at index.
-        """
-
-    @abstractmethod
     def frameSize(self) -> tuple[int, int]:
         """Returns the size of the frames.
 
@@ -118,7 +177,7 @@ class FrameSource(ABC):
 
     @abstractmethod
     def thumbnail(self) -> np.ndarray:
-        """Makes a display-ready thumbnail of the source, leaving its demosaic params as they are.
+        """Makes a display-referred thumbnail of the source, leaving its demosaic params as they are.
 
         The thumbnail is shown as sRGB as it is, so it only needs to look close to the first frame, as a camera's own
         rendering does.
@@ -127,30 +186,52 @@ class FrameSource(ABC):
             The thumbnail as uint8 RGB, possibly at a reduced size.
         """
 
-    @staticmethod
-    def convertDepth(image: np.ndarray, toDtype: type | None = None) -> np.ndarray:
-        """Converts a frame read from a source to another depth.
+    @abstractmethod
+    def readFrame(
+        self,
+        index: int,
+        atRecordedDepth: bool = False,
+        fastestDemosaic: bool = False,
+    ) -> Frame | None:
+        """Reads one frame as linear working data, demosaiced as the source's demosaic params say.
+
+        Every frame is linearized like the first one.
 
         Args:
-            image: A frame as readFrame returns it.
-            toDtype: The output's dtype: np.float32 for a 0-1 scale, np.uint8 for 8 bits
-                (16-bit frames keep their high byte), or None to keep the input's dtype.
+            index: The frame's index.
+            atRecordedDepth: Whether to round frames the source widened back to the depth they were recorded at,
+                which the thresholds on measurements were tuned on. Ignored by sources that don't widen frames.
+            fastestDemosaic:
+                If True, demosaic with the fastest algorithm instead of the one set on ``self.demosaicParams``.
 
         Returns:
-            The frame at the new depth.
-
-        Raises:
-            ValueError: If the frame's dtype or toDtype isn't supported.
+            The frame, or None if the source has no readable frame at index.
         """
-        if image.dtype not in (np.uint8, np.uint16):
-            raise ValueError(f"Unsupported frame dtype: {image.dtype}")
-        if toDtype not in (None, np.float32, np.uint8):
-            raise ValueError(f"Unsupported toDtype: {toDtype}")
-        if toDtype == np.float32:
-            return image.astype(np.float32) / np.iinfo(image.dtype).max
-        if toDtype == np.uint8 and image.dtype == np.uint16:
-            return (image >> 8).astype(np.uint8)
-        return image
+
+    @property
+    @abstractmethod
+    def firstFrameFacts(self) -> FrameSource.FrameFacts:
+        """What the first frame says about the source, read from it the first time it is needed."""
+
+    def differsFromFirst(self, stored: StoredFrame) -> bool:
+        """Returns whether a stored frame is described differently from the source's first."""
+        first = self.firstFrameFacts
+        return (stored.linearizeParams, stored.workingSpace) != (first.linearizeParams, first.workingSpace)
+
+    def frameWorkingSpace(self) -> ColorSpace.WorkingSpace:
+        """Returns the working space of the frames readFrame returns, demosaiced as the source's demosaic params say."""
+        return self._workingSpaceFor(self.demosaicParams)
+
+    @abstractmethod
+    def _workingSpaceFor(self, demosaicParams: DemosaicParams | None) -> ColorSpace.WorkingSpace:
+        """Returns the working space of the frames demosaiced as some demosaic params say.
+
+        Args:
+            demosaicParams: The demosaic params.
+
+        Returns:
+            The working space.
+        """
 
     @abstractmethod
     def supportedMosaicPatterns(self) -> list[MosaicPattern | OFF]:
@@ -262,7 +343,8 @@ class FrameSource(ABC):
 class OpenCVDemosaicSource(FrameSource):
     """A source whose stored frames may be a mosaic, which OpenCV demosaics.
 
-    Auto demosaics gray frames that the pixel guess finds a mosaic in, with Edge-aware.
+    Auto demosaics gray frames whose file states a pattern, or that the pixel guess finds a mosaic in, with
+    Edge-aware.
     """
 
     DEMOSAIC_LIBRARY_NAME = "OpenCV"
@@ -290,11 +372,13 @@ class OpenCVDemosaicSource(FrameSource):
     # the user last picked the other member, each family's first is used.
     MOSAIC_FAMILIES = ((MosaicPattern.RGGB, MosaicPattern.BGGR), (MosaicPattern.GRBG, MosaicPattern.GBRG))
 
-    class FrameFacts(NamedTuple):
-        """Hints about the inputs derived from one frame."""
+    @dataclass(frozen=True)
+    class OpenCVFrameFacts(FrameSource.FrameFacts):
+        """Hints about the inputs derived from one frame, for OpenCV's demosaic."""
         isGray: bool  # Whether its channels are equal, so it may be a mosaic
-        is8Bit: bool  # Whether it is stored at 8 bits
-        mosaicFamily: tuple[MosaicPattern, MosaicPattern] | None  # The family guessMosaicFamily finds, if any
+        is8Bit: bool  # Whether it was recorded at 8 bits
+        # The family guessMosaicFamily finds, if the frame is gray and its file states no pattern
+        mosaicFamily: tuple[MosaicPattern, MosaicPattern] | None
 
     def __getstate__(self) -> dict[str, object]:
         """Pickles everything but the cached first frame, for memory efficiency.
@@ -307,36 +391,47 @@ class OpenCVDemosaicSource(FrameSource):
         return state
 
     @abstractmethod
-    def readStored(self, index: int) -> np.ndarray | None:
-        """Reads one frame as stored or very minimally decoded (NOT demosaiced).
+    def readStored(self, index: int) -> StoredFrame | None:
+        """Reads one frame as stored or very minimally decoded (NOT demosaiced), with its own description.
 
         Args:
             index: The frame's index.
 
         Returns:
             The frame in BGR order, or a single channel for gray or Bayer mosaic frames.
-            Dtype is either uint8 or uint16, whichever is more like the original. None if
-            the source has no readable frame at index. The array may share memory with the
-            source's own cache, so copy it before modifying it.
+            Dtype is uint8 or uint16, whichever is more like the original, or float32 for
+            float FITS data. None if the source has no readable frame at index. The array may
+            share memory with the source's own cache, so copy it before modifying it.
         """
 
     @cached_property
-    def firstFrame(self) -> np.ndarray | None:
+    def firstFrame(self) -> StoredFrame | None:
         """The first frame as readStored returns it, read once for the thumbnail and the facts; close releases it."""
         return self.readStored(0)
 
     @cached_property
-    def firstFrameFacts(self) -> OpenCVDemosaicSource.FrameFacts:
-        """What the first frame says about the source, derived the first time it is needed."""
-        image = self.firstFrame
-        if(image is None):
-            # Without a first frame to judge by, the frames are read as color, as they are when no mosaic is found
-            return OpenCVDemosaicSource.FrameFacts(isGray=False, is8Bit=False, mosaicFamily=None)
-        isGray = OpenCVDemosaicSource.isGray(image)
-        return OpenCVDemosaicSource.FrameFacts(
+    @override
+    def firstFrameFacts(self) -> OpenCVDemosaicSource.OpenCVFrameFacts:
+        """The first frame is read as stored, which also tells whether it may be a mosaic and its recorded depth."""
+        stored = self.firstFrame
+        if(stored is None):
+            # Without a first frame to judge by, the frames are read as untagged color, as they are when no mosaic is
+            # found
+            return OpenCVDemosaicSource.OpenCVFrameFacts(
+                linearizeParams=LinearizeParams(transfer=ColorSpace.SRGB_CURVE),
+                workingSpace=ColorSpace.SRGB,
+                isGray=False,
+                is8Bit=False,
+                mosaicFamily=None,
+            )
+        isGray = OpenCVDemosaicSource.isGray(stored.image)
+        guess = isGray and stored.linearizeParams.bayerPattern is None
+        return OpenCVDemosaicSource.OpenCVFrameFacts(
+            linearizeParams=stored.linearizeParams,
+            workingSpace=stored.workingSpace,
             isGray=isGray,
-            is8Bit=image.dtype == np.uint8,
-            mosaicFamily=OpenCVDemosaicSource.guessMosaicFamily(image) if isGray else None,
+            is8Bit=stored.image.dtype == np.uint8 or self._recordedBits() == 8,
+            mosaicFamily=OpenCVDemosaicSource.guessMosaicFamily(stored.image) if guess else None,
         )
 
     @staticmethod
@@ -345,6 +440,14 @@ class OpenCVDemosaicSource(FrameSource):
         return image.ndim == 2 or (np.array_equal(image[:, :, 0], image[:, :, 1]) and
                                    np.array_equal(image[:, :, 1], image[:, :, 2]))
 
+    def _recordedBits(self) -> int | None:
+        """Returns the bit depth the frames were recorded at, when readStored widens them.
+
+        Returns:
+            The recorded depth, or None if frames are read at the depth they were recorded at.
+        """
+        return None
+
     @override
     def supportedMosaicPatterns(self) -> list[MosaicPattern | OFF]:
         """A gray frame may be a mosaic of any 2×2 pattern, a color one is not."""
@@ -352,7 +455,7 @@ class OpenCVDemosaicSource(FrameSource):
 
     @override
     def supportedDemosaicAlgorithms(self) -> list[DemosaicAlgorithm]:
-        """OpenCV's algorithms for gray frames; VNG only works on 8-bit frames."""
+        """OpenCV's algorithms for gray frames; VNG only works on 8-bit recordings."""
         first = self.firstFrameFacts
         if(not first.isGray):
             return []
@@ -361,13 +464,16 @@ class OpenCVDemosaicSource(FrameSource):
 
     @override
     def autoDemosaicParams(self, rememberedPattern: MosaicPattern | None = None) -> DemosaicParams | None:
-        """Gray frames are a mosaic when the pixel guess finds one, of the family member the user last picked or else
-        the family's first (RGGB or GRBG); the algorithm is Edge-aware.
+        """Gray frames are a mosaic of the pattern their file states, else when the pixel guess finds one, of the
+        family member the user last picked or else the family's first (RGGB or GRBG); the algorithm is Edge-aware.
         """
-        family = self.firstFrameFacts.mosaicFamily
-        if(family is None):
+        first = self.firstFrameFacts
+        if(first.isGray and first.linearizeParams.bayerPattern is not None):
+            pattern = first.linearizeParams.bayerPattern
+        elif(first.mosaicFamily is not None):
+            pattern = rememberedPattern if rememberedPattern in first.mosaicFamily else first.mosaicFamily[0]
+        else:
             return None
-        pattern = rememberedPattern if rememberedPattern in family else family[0]
         return DemosaicParams(pattern, self.DEFAULT_DEMOSAIC_ALGORITHM)
 
     @staticmethod
@@ -383,6 +489,9 @@ class OpenCVDemosaicSource(FrameSource):
         Returns:
             The family the pattern is in, or None if the frame isn't a mosaic.
         """
+        if(image.dtype not in (np.uint8, np.uint16)):
+            # Float frames are guessed from a 16-bit copy, since demosaicing needs integers
+            image = np.around(np.clip(image/max(float(image.max()), 1e-12), 0, 1)*65535).astype(np.uint16)
         rggb, grbg, gbrg, bggr = (
             OpenCVDemosaicSource.demosaic(
                 img=image,
@@ -430,12 +539,24 @@ class OpenCVDemosaicSource(FrameSource):
         return cv2.cvtColor(img, code)[2:h+2, 2:w+2]
 
     @override
-    def readFrame(self, index: int, fastestDemosaic: bool = False) -> np.ndarray | None:
-        """The stored frame is demosaiced with OpenCV."""
-        image = self.readStored(index)
-        if(image is None):
+    def readFrame(
+        self,
+        index: int,
+        atRecordedDepth: bool = False,
+        fastestDemosaic: bool = False,
+    ) -> Frame | None:
+        """Demosaiced frames are sensor data: the container's curve and primaries are ignored, and the levels the file
+        states are kept, else black is 0 and white is the type's maximum.
+        """
+        stored = self.readStored(index)
+        if(stored is None):
             return None
-        return OpenCVDemosaicSource.demosaic(img=image, demosaicParams=self.getDemosaicParams(fastestDemosaic))
+        image = self.toWorkingData(
+            image=stored.image,
+            demosaicParams=self.getDemosaicParams(fastestDemosaic),
+            atRecordedDepth=atRecordedDepth,
+        )
+        return Frame(image, self.differsFromFirst(stored))
 
     @override
     def close(self) -> None:
@@ -445,9 +566,78 @@ class OpenCVDemosaicSource(FrameSource):
     @override
     def thumbnail(self) -> np.ndarray:
         """The first frame, demosaiced as Auto resolves."""
-        image = OpenCVDemosaicSource.demosaic(img=self.firstFrame, demosaicParams=self.autoDemosaicParams())
-        image = FrameSource.convertDepth(image=image, toDtype=np.uint8)
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        demosaicParams = self.autoDemosaicParams()
+        first = self.firstFrame
+        assert first is not None
+        image = self.toWorkingData(image=first.image, demosaicParams=demosaicParams)
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        return ColorSpace.displayImage(img=image, workingSpace=self._workingSpaceFor(demosaicParams))
+
+    def toWorkingData(
+        self,
+        image: np.ndarray,
+        demosaicParams: DemosaicParams | None,
+        atRecordedDepth: bool = False,
+    ) -> np.ndarray:
+        """Turns a stored image into linear working data, linearized like the first frame.
+
+        Args:
+            image: The image as readStored returns it.
+            demosaicParams: The demosaic params; None if the image isn't demosaiced.
+            atRecordedDepth: Whether to round an image readStored widened back to the depth it was recorded at.
+
+        Returns:
+            The linear float32 BGR image.
+        """
+        linearizeParams = self.firstFrameFacts.linearizeParams
+        if(image.dtype == np.uint16 and self._recordedBits() == 8 and (atRecordedDepth or demosaicParams is not None)):
+            # Demosaic 8-bit video as 8-bit (VNG only works on uint8)
+            image = np.around(image/257).astype(np.uint8)
+        if(demosaicParams is None):
+            image = OpenCVDemosaicSource.demosaic(img=image, demosaicParams=None)
+        else:
+            image, linearizeParams = OpenCVDemosaicSource.sensorData(
+                image=image,
+                linearizeParams=linearizeParams,
+                demosaicParams=demosaicParams,
+            )
+        return linearize(img=image, linearizeParams=linearizeParams)
+
+    @staticmethod
+    def sensorData(
+        image: np.ndarray,
+        linearizeParams: LinearizeParams,
+        demosaicParams: DemosaicParams,
+    ) -> tuple[np.ndarray, LinearizeParams]:
+        """Demosaics stored values as a mosaic of sensor data, with no curve and no primaries.
+
+        Black is 0, since no source OpenCV demosaics states a black level. White is the level the file states (FITS),
+        else the type's maximum.
+
+        Args:
+            image: The stored image (BGR, or gray).
+            linearizeParams: The stored values' linearize params.
+            demosaicParams: The pattern and algorithm, which are not UNSPECIFIED.
+
+        Returns:
+            The demosaiced image (BGR) and its linearize params.
+        """
+        white = linearizeParams.whiteLevel
+        if(white is None):
+            white = float(np.iinfo(image.dtype).max) if np.issubdtype(image.dtype, np.integer) else 1.0
+        if(image.dtype not in (np.uint8, np.uint16)):
+            # OpenCV only demosaics integers
+            image = np.around(np.clip(image*(65535/white), 0, 65535)).astype(np.uint16)
+            white = 65535.0
+        image = OpenCVDemosaicSource.demosaic(img=image, demosaicParams=demosaicParams)
+        return (image, LinearizeParams(whiteLevel=white))
+
+    @override
+    def _workingSpaceFor(self, demosaicParams: DemosaicParams | None) -> ColorSpace.WorkingSpace:
+        """The first frame's working space, or one without primaries when the frames are demosaiced, since they are
+        sensor data.
+        """
+        return self.firstFrameFacts.workingSpace if demosaicParams is None else ColorSpace.UNTAGGED
 
 class ImageSequenceSource(OpenCVDemosaicSource):
     """A list of image files, one frame per file."""
@@ -463,27 +653,12 @@ class ImageSequenceSource(OpenCVDemosaicSource):
     @staticmethod
     @override
     def canOpen(path: str | list[str]) -> bool:
-        """Accepts an image file, or a list of one or more image files, but not raw camera files.
+        """Accepts an image file OpenCV reads, or a list of one or more of them, but not raw camera files.
 
-        Each file must be recognized, without decoding its pixels, by one of the readers
-        readStored decodes with, in its order: an image format OpenCV reads, then a FITS file
-        with image data.
+        Each file must be recognized without decoding its pixels.
         """
         paths = [path] if isinstance(path, str) else path
-        for file in paths:
-            if(CameraRawSource.isRaw(file)):
-                return False
-            if(cv2.haveImageReader(file)):
-                continue
-            try:
-                from astropy.io import fits
-                with fits.open(file) as hdus:
-                    if(any(hdu.header.get("NAXIS", 0) > 0 for hdu in hdus)):
-                        continue
-            except Exception:
-                pass
-            return False
-        return len(paths) > 0
+        return len(paths) > 0 and all(cv2.haveImageReader(file) and not CameraRawSource.isRaw(file) for file in paths)
 
     @override
     def filePaths(self) -> list[str]:
@@ -494,39 +669,114 @@ class ImageSequenceSource(OpenCVDemosaicSource):
         return len(self.paths)
 
     @override
-    def readStored(self, index: int) -> np.ndarray | None:
-        """FITS files are scaled to 16 bits."""
+    def readStored(self, index: int) -> StoredFrame | None:
+        """Each file is described by its own color tags."""
         if(index >= len(self.paths)):
             return None
-        return ImageSequenceSource._readImageFile(self.paths[index])
+        file = self.paths[index]
+        # Any depth and channel count, without alpha and with the EXIF orientation applied
+        img = cv2.imread(file, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_ANYCOLOR)
+        linearizeParams, workingSpace = ImageSequenceSource.describeImage(file=file)
+        return StoredFrame(ImageSequenceSource.toSupportedDtype(img), linearizeParams, workingSpace)
 
     @staticmethod
-    def _readImageFile(file: str) -> np.ndarray:
-        """Decodes an image file as an image OpenCV reads, else FITS.
+    def toSupportedDtype(img: np.ndarray) -> np.ndarray:
+        """Returns image data as uint8, uint16 or float32, the types the pipeline handles.
+
+        Other integer types are scaled from their maximum to 0-1 floats; floats are taken as 0-1 already.
 
         Args:
-            file: The image file.
+            img: The image as read.
 
         Returns:
-            The image. An image OpenCV reads keeps its stored depth and channels, and a FITS
-            image is stretched to the full 16-bit range.
+            The image as uint8, uint16 or float32.
         """
-        image = cv2.imread(file, cv2.IMREAD_UNCHANGED)
-        if image is not None:
-            return image
-        from astropy.io import fits
-
-        image = fits.getdata(file)
-        maxVal = np.iinfo(image.dtype).max if np.issubdtype(image.dtype, np.integer) else 1
-        maxOut = np.iinfo(np.uint16).max
-        image = (image.astype(np.float32) / maxVal) * maxOut
-        cv2.normalize(image, image, alpha=0, beta=maxOut, norm_type=cv2.NORM_MINMAX)
-        return image.astype(np.uint16)
+        if(img.dtype in (np.uint8, np.uint16)):
+            return img
+        if(np.issubdtype(img.dtype, np.integer)):
+            return (img.astype(np.float64)/np.iinfo(img.dtype).max).astype(np.float32)
+        return img.astype(np.float32)
 
     @override
     def frameSize(self) -> tuple[int, int]:
-        height, width = ImageSequenceSource._readImageFile(self.paths[0]).shape[:2]
+        frame = self.readStored(0)
+        assert frame is not None
+        height, width = frame.image.shape[:2]
         return (width, height)
+
+    @staticmethod
+    def pngChunks(file: str) -> list[tuple[bytes, bytes]]:
+        """Returns the chunks of a PNG file before its first IDAT.
+
+        Args:
+            file: Path of the file.
+
+        Returns:
+            The chunks as (type, data), empty when the file isn't a PNG.
+        """
+        chunks = []
+        try:
+            for chunkType, data in pypng.Reader(filename=file).chunks():
+                if(chunkType == b"IDAT"):
+                    break
+                chunks.append((chunkType, data))
+        except pypng.Error:
+            pass
+        return chunks
+
+    @staticmethod
+    def fromPNGChunks(
+        chunks: list[tuple[bytes, bytes]],
+    ) -> tuple[ColorSpace.Transfer | None, ColorSpace.WorkingSpace] | None:
+        """Describes a PNG from its color chunks, with the precedence cICP > sRGB > cHRM/gAMA; iCCP is ignored.
+
+        Args:
+            chunks: The PNG's chunks before IDAT.
+
+        Returns:
+            The transfer curve to undo and the working space, or None when the PNG is untagged. A cHRM without gAMA
+            has the sRGB curve.
+        """
+        chunkData = dict(chunks)
+        if(b"cICP" in chunkData):
+            return ColorSpace.fromCICP(primaries=chunkData[b"cICP"][0], transfer=chunkData[b"cICP"][1])
+        if(b"sRGB" in chunkData):
+            return (ColorSpace.SRGB_CURVE, ColorSpace.SRGB)
+        if(b"gAMA" in chunkData or b"cHRM" in chunkData):
+            workingSpace = ColorSpace.UNTAGGED
+            if(b"cHRM" in chunkData):
+                v = np.array(struct.unpack(">8I", chunkData[b"cHRM"][:32]))/100000
+                workingSpace = ColorSpace.fromPrimaries(primaries=v[2:8].reshape(3, 2), white=v[0:2])
+            transfer = ColorSpace.SRGB_CURVE
+            if(b"gAMA" in chunkData):
+                gAMA = struct.unpack(">I", chunkData[b"gAMA"][:4])[0]
+                if(gAMA == 45455 and workingSpace.toXYZ is None):
+                    return (ColorSpace.SRGB_CURVE, ColorSpace.SRGB)
+                elif(gAMA == 45455 and workingSpace == ColorSpace.SRGB):
+                    transfer = ColorSpace.SRGB_CURVE
+                elif(gAMA == 100000):
+                    transfer = None
+                elif(gAMA > 0):
+                    transfer = ("Gamma", 100000/gAMA)
+            return (transfer, workingSpace)
+        return None
+
+    @staticmethod
+    def describeImage(file: str) -> tuple[LinearizeParams, ColorSpace.WorkingSpace]:
+        """Describes a (non RAW, non FITS) image file from its color tags.
+
+        Only PNG color chunks are read; ICC profiles and EXIF aren't, so JPEGs and TIFFs are always untagged.
+
+        Args:
+            file: Path of the file.
+
+        Returns:
+            The linearize params and working space; untagged files are sRGB whatever their type, as PNG's
+            specification defaults them, and close to TIFF's default of gamma 2.2.
+        """
+        transfer, workingSpace = (ImageSequenceSource.fromPNGChunks(ImageSequenceSource.pngChunks(file))
+                                  or (ColorSpace.SRGB_CURVE, ColorSpace.SRGB))
+        return (LinearizeParams(transfer=transfer), workingSpace)
 
 class CameraRawSource(FrameSource):
     """A list of camera RAW files, one frame per file, decoded and demosaiced by LibRaw."""
@@ -546,8 +796,9 @@ class CameraRawSource(FrameSource):
         DemosaicAlgorithm.AAHD: "AAHD",
     }
 
-    class FrameFacts(NamedTuple):
-        """Hints about the inputs derived from one frame."""
+    @dataclass(frozen=True)
+    class RawFrameFacts(FrameSource.FrameFacts):
+        """Hints about the inputs derived from one frame, for LibRaw's demosaic."""
         sensorPattern: MosaicPattern | UNSPECIFIED | None  # The sensor's pattern, as readMosaicPattern reads it
 
     def __init__(self, path: str | list[str]) -> None:
@@ -596,14 +847,20 @@ class CameraRawSource(FrameSource):
 
     @override
     def frameSize(self) -> tuple[int, int]:
-        height, width = CameraRawSource.decodeRaw(file=self.paths[0]).shape[:2]
+        height, width = CameraRawSource.decodeRaw(file=self.paths[0]).image.shape[:2]
         return (width, height)
 
     @cached_property
-    def firstFrameFacts(self) -> CameraRawSource.FrameFacts:
+    @override
+    def firstFrameFacts(self) -> CameraRawSource.RawFrameFacts:
         """What the first file says about the source, read from its metadata without decoding."""
         with rawpy.imread(self.paths[0]) as raw:
-            return CameraRawSource.FrameFacts(sensorPattern=CameraRawSource.readMosaicPattern(raw))
+            linearizeParams, workingSpace = CameraRawSource.fromRAW(raw)
+            return CameraRawSource.RawFrameFacts(
+                linearizeParams=linearizeParams,
+                workingSpace=workingSpace,
+                sensorPattern=CameraRawSource.readMosaicPattern(raw),
+            )
 
     @staticmethod
     def readMosaicPattern(raw: rawpy.RawPy) -> MosaicPattern | UNSPECIFIED | None:
@@ -639,13 +896,25 @@ class CameraRawSource(FrameSource):
         return None if pattern is None else DemosaicParams(pattern, self.DEFAULT_DEMOSAIC_ALGORITHM)
 
     @override
-    def readFrame(self, index: int, fastestDemosaic: bool = False) -> np.ndarray | None:
+    def readFrame(
+        self,
+        index: int,
+        atRecordedDepth: bool = False,
+        fastestDemosaic: bool = False,
+    ) -> Frame | None:
         """LibRaw demosaics the frame, with the demosaic params' algorithm if they have one, else as it chooses."""
         if(index >= len(self.paths)):
             return None
         demosaicParams = self.getDemosaicParams(fastestDemosaic)
         algorithm = UNSPECIFIED if demosaicParams is None else demosaicParams.algorithm
-        return CameraRawSource.decodeRaw(file=self.paths[index], algorithm=algorithm)
+        stored = CameraRawSource.decodeRaw(file=self.paths[index], algorithm=algorithm)
+        linear = linearize(img=stored.image, linearizeParams=self.firstFrameFacts.linearizeParams)
+        return Frame(linear, self.differsFromFirst(stored))
+
+    @override
+    def _workingSpaceFor(self, demosaicParams: DemosaicParams | None) -> ColorSpace.WorkingSpace:
+        """The camera's working space, whatever the demosaic params: LibRaw's demosaic keeps it."""
+        return self.firstFrameFacts.workingSpace
 
     @override
     def thumbnail(self) -> np.ndarray:
@@ -684,7 +953,7 @@ class CameraRawSource(FrameSource):
         return cv2.cvtColor(cv2.imdecode(np.frombuffer(thumb.data, np.uint8), flags), cv2.COLOR_BGR2RGB)
 
     @staticmethod
-    def decodeRaw(file: str, algorithm: DemosaicAlgorithm | UNSPECIFIED = UNSPECIFIED) -> np.ndarray:
+    def decodeRaw(file: str, algorithm: DemosaicAlgorithm | UNSPECIFIED = UNSPECIFIED) -> StoredFrame:
         """Decodes a raw camera file with LibRaw.
 
         Args:
@@ -692,18 +961,223 @@ class CameraRawSource(FrameSource):
             algorithm: The demosaic algorithm; UNSPECIFIED lets LibRaw choose.
 
         Returns:
-            The image as 16-bit BGR.
+            The stored image (BGR), its linearize params and its working space.
         """
         options = {}
         if(algorithm is not UNSPECIFIED):
             libRawAlgorithmName = CameraRawSource.LIBRAW_DEMOSAIC_ALGORITHMS[algorithm]
             options["demosaic_algorithm"] = rawpy.DemosaicAlgorithm[libRawAlgorithmName]
         with rawpy.imread(file) as raw:
-            img = raw.postprocess(output_bps=16, **options)
-        return cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            # user_black only keeps the common black level in; user_cblack keeps the per-channel offsets in too.
+            img = raw.postprocess(user_black=0,
+                                  user_cblack=[0, 0, 0, 0],
+                                  user_wb=list(CameraRawSource.asShotMultipliers(raw)),
+                                  adjust_maximum_thr=0,
+                                  output_color=rawpy.ColorSpace.raw,
+                                  gamma=(1, 1),
+                                  no_auto_bright=True,
+                                  output_bps=16,
+                                  **options)
+            linearizeParams, workingSpace = CameraRawSource.fromRAW(raw)
+        return StoredFrame(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), linearizeParams, workingSpace)
+
+    @staticmethod
+    def rawRGBCam(raw: rawpy.RawPy) -> np.ndarray | None:
+        """Returns the camera -> linear sRGB matrix of a RAW file, whose rows sum to 1.
+
+        Args:
+            raw: The opened raw camera file.
+
+        Returns:
+            The 3×3 matrix from LibRaw's color_matrix (DNG) or rgb_xyz_matrix (its per-model table), or None when
+            LibRaw has neither.
+        """
+        colorMatrix = np.array(raw.color_matrix, dtype=np.float64)[:3, :3]
+        xyzToCam = np.array(raw.rgb_xyz_matrix, dtype=np.float64)[:3, :3]
+        if(np.any(colorMatrix)):
+            return colorMatrix
+        elif(np.any(xyzToCam)):
+            camRGB = xyzToCam @ ColorSpace.SRGB.toXYZ
+            camRGB /= camRGB.sum(axis=1, keepdims=True)
+            return np.linalg.inv(camRGB)
+        return None
+
+    @staticmethod
+    def asShotMultipliers(raw: rawpy.RawPy) -> np.ndarray:
+        """Returns the camera's as-shot white balance multipliers, normalized to green.
+
+        Args:
+            raw: The opened raw camera file.
+
+        Returns:
+            The four multipliers (R, G, B, G2), with G2 = G when the file gives none (Fuji); all 1 when the file
+            states no usable white balance.
+        """
+        multipliers = np.array(raw.camera_whitebalance, dtype=np.float64)
+        if(multipliers[3] == 0):
+            multipliers[3] = multipliers[1]
+        if(np.any(multipliers <= 0)):
+            return np.ones(4)
+        return multipliers/multipliers[1]
+
+    @staticmethod
+    def fromRAW(raw: rawpy.RawPy) -> tuple[LinearizeParams, ColorSpace.WorkingSpace]:
+        """Describes a RAW file decoded linear in camera RGB, balanced as shot and with its black level in.
+
+        Args:
+            raw: The opened raw camera file.
+
+        Returns:
+            The sensor levels, the as-shot multipliers LibRaw applied and the D65 reference multipliers, and the
+            camera's working space; UNTAGGED with a warning and no reference multipliers when LibRaw has no matrix.
+        """
+        black = [float(v) for v in raw.black_level_per_channel]
+        if(raw.num_colors == 3):
+            # LibRaw indexes 3-color levels by color as R, G1, B, G2 (its color_desc "RGBG"),
+            # regardless of the actual mosaic pattern in the file.
+            r, g1, b, g2 = black[0:4]
+            # Average the two greens, they're unlikely to be very different anyway.
+            blackLevel = (r, (g1 + g2)/2, b)
+        else:
+            # The black levels supplied by LibRaw are either unsupported, so just fallback
+            # to taking the average.
+            blackLevel = (float(np.mean(black)),)
+        asShot = CameraRawSource.asShotMultipliers(raw)
+        # LibRaw scales the multipliers so that the smallest maps the white level to 16 bits
+        applied = asShot/asShot.min()*65535/float(raw.white_level)
+        linearizeParams = LinearizeParams(
+            blackLevel=blackLevel,
+            whiteLevel=float(raw.white_level),
+            asShotMultipliers=(float(applied[0]), float(applied[1]), float(applied[2])),
+        )
+        rgbCam = CameraRawSource.rawRGBCam(raw)
+        if(rgbCam is not None):
+            daylight = np.array(raw.daylight_whitebalance[:3], dtype=np.float64)
+            linearizeParams = dataclasses.replace(
+                linearizeParams,
+                daylightMultipliers=tuple(float(v) for v in daylight/daylight[1]),
+            )
+        else:
+            warnings.warn(
+                message="LibRaw has no color matrix for this camera, its colors are shown as sRGB",
+                category=ColorSpace.ColorWarning,
+            )
+            return (linearizeParams, ColorSpace.UNTAGGED)
+        return (linearizeParams, ColorSpace.WorkingSpace(toXYZ=ColorSpace.SRGB.toXYZ @ rgbCam))
+
+class FitsSource(ImageSequenceSource):
+    """A list of FITS files with image data, one frame per file, read by astropy."""
+
+    @staticmethod
+    @override
+    def canOpen(path: str | list[str]) -> bool:
+        """Accepts a FITS file with image data, or a list of one or more of them."""
+        paths = [path] if isinstance(path, str) else path
+        if(len(paths) == 0):
+            return False
+        try:
+            from astropy.io import fits
+            for file in paths:
+                with fits.open(file) as hdus:
+                    if(not any(hdu.header.get("NAXIS", 0) > 0 for hdu in hdus)):
+                        return False
+        except Exception:
+            return False
+        return True
+
+    @override
+    def readStored(self, index: int) -> StoredFrame | None:
+        """Frames are stored as float32 unless they are 8 or 16 bits; the file states the Bayer pattern and levels."""
+        if(index >= len(self.paths)):
+            return None
+        from astropy.io import fits
+        with fits.open(self.paths[index]) as hdus:
+            hdu = next(hdu for hdu in hdus if hdu.data is not None)
+            # astropy returns big-endian data, which OpenCV and the lookup tables would misread
+            img = np.asarray(hdu.data)
+            img = img.astype(img.dtype.newbyteorder("="))
+            header = hdu.header
+            if(img.ndim == 3):
+                # Color planes (RGB) first
+                img = np.ascontiguousarray(np.moveaxis(img[:3], 0, -1)[:, :, ::-1])
+            linearizeParams = FitsSource.fromFITS(header=header, data=img)
+        if(img.dtype not in (np.uint8, np.uint16)):
+            img = img.astype(np.float32)
+        return StoredFrame(img, linearizeParams, ColorSpace.UNTAGGED)
+
+    @staticmethod
+    def normalizeBayerPattern(
+        pattern: str,
+        xOffset: int = 0,
+        yOffset: int = 0,
+        bottomUp: bool = False,
+        height: int = 0,
+    ) -> MosaicPattern | None:
+        """Normalizes a FITS Bayer pattern to the pattern at the first stored pixel.
+
+        Args:
+            pattern: BAYERPAT, e.g. "RGGB".
+            xOffset: XBAYROFF, columns the pattern is shifted by.
+            yOffset: YBAYROFF, rows the pattern is shifted by.
+            bottomUp: Whether ROWORDER is BOTTOM-UP, so the pattern describes the image flipped vertically.
+            height: Image height, used for bottom-up images.
+
+        Returns:
+            The 2×2 pattern of the stored data, or None when the pattern isn't a 2×2 RGB one.
+        """
+        pattern = pattern.strip().upper()
+        if(len(pattern) != 4 or sorted(pattern) != ["B", "G", "G", "R"]):
+            return None
+        rows = [pattern[0:2], pattern[2:4]]
+        if(yOffset % 2):
+            rows = rows[::-1]
+        if(xOffset % 2):
+            rows = [row[::-1] for row in rows]
+        if(bottomUp and height % 2 == 0):
+            rows = rows[::-1]
+        result = rows[0] + rows[1]
+        if(result not in ("RGGB", "GRBG", "GBRG", "BGGR")):
+            return None
+        return MosaicPattern(result)
+
+    @staticmethod
+    def fromFITS(header: Mapping[str, Any], data: np.ndarray) -> LinearizeParams:
+        """Describes FITS data as sensor data: its Bayer pattern and levels.
+
+        Args:
+            header: The FITS header (astropy.io.fits.Header or a dict).
+            data: The (first frame's) data.
+
+        Returns:
+            The linearize params: no black level, since FITS has no standard keyword for one; white from DATAMAX or
+            SATURATE, else the integer type's maximum, else 1.0 for float data within 0-1 and 65535 otherwise.
+        """
+        bayerPattern = None
+        if("BAYERPAT" in header):
+            bayerPattern = FitsSource.normalizeBayerPattern(
+                pattern=str(header["BAYERPAT"]),
+                xOffset=int(header.get("XBAYROFF", 0)),
+                yOffset=int(header.get("YBAYROFF", 0)),
+                bottomUp=str(header.get("ROWORDER", "")).strip().upper() == "BOTTOM-UP",
+                height=data.shape[0],
+            )
+        if("DATAMAX" in header and float(header["DATAMAX"]) > 0):
+            white = float(header["DATAMAX"])
+        elif("SATURATE" in header and float(header["SATURATE"]) > 0):
+            white = float(header["SATURATE"])
+        elif(np.issubdtype(data.dtype, np.integer)):
+            white = float(np.iinfo(data.dtype).max)
+        elif(np.nanmin(data) >= 0 and np.nanmax(data) <= 1):
+            white = 1.0
+        else:
+            white = 65535.0
+        return LinearizeParams(bayerPattern=bayerPattern, whiteLevel=white)
 
 class VideoSource(OpenCVDemosaicSource):
-    """A video file decoded with PyAV."""
+    """A video file decoded with PyAV, described by its stream's color tags."""
+
+    # CICP matrix coefficients codes, by the swscale matrix (an av.video.reformatter.Colorspace value) that decodes them
+    YUV_MATRICES = {1: 1, 4: 4, 5: 5, 6: 5, 7: 7, 9: 9, 10: 9}
 
     # The frames' sorted presentation timestamps. Cached by frameTimestamps.
     # Units are the video stream's time base (stream.time_base).
@@ -760,7 +1234,7 @@ class VideoSource(OpenCVDemosaicSource):
         return [self.path]
 
     def openContainer(self) -> None:
-        """Opens the video, if needed."""
+        """Opens the video, if needed, and describes it from its stream's color tags."""
         if(self.container is not None):
             return
         self.container = av.open(self.path)
@@ -769,13 +1243,58 @@ class VideoSource(OpenCVDemosaicSource):
         # videos have only one slice per frame.
         self.stream.thread_type = "AUTO"
         codec = self.stream.codec_context
-        if(codec.format is not None and codec.format.name == "pal8"):
+        self.videoBits = 8
+        formatName = ""
+        isYUV = True
+        if(codec.format is not None):
+            formatName = codec.format.name
+            self.videoBits = VideoSource.formatBits(codec.format)
+            isYUV = not codec.format.is_rgb and len(codec.format.components) >= 3
+        transfer, self.workingSpace = ColorSpace.fromVideoTags(primaries=codec.color_primaries,
+                                                               transfer=codec.color_trc,
+                                                               isYUV=isYUV)
+        self.linearizeParams = LinearizeParams(transfer=transfer)
+        self.yuvMatrix = VideoSource.YUV_MATRICES.get(codec.colorspace, 1) if isYUV else None
+        self.limitedRange = VideoSource.isLimitedRange(colorRange=codec.color_range,
+                                                       isYUV=isYUV,
+                                                       fullRangeFormat=formatName.startswith("yuvj"))
+        if(formatName == "pal8"):
             # Demuxers like AVI's attach the palette only to the first packet, which the decoder must see before a seek.
             next(self.container.decode(self.stream), None)
             self.container.seek(0, stream=self.stream, backward=True)
         self.decoder = None
         self.lastIndex = None
         self.lastFrame = None
+
+    @staticmethod
+    def isLimitedRange(colorRange: int | None, isYUV: bool, fullRangeFormat: bool) -> bool:
+        """Returns whether a stream's values are limited range, each missing tag falling back on its own.
+
+        Args:
+            colorRange: FFmpeg color range (1 = limited, 2 = full, 0 or None = unspecified).
+            isYUV: Whether the pixel format is YUV (otherwise RGB or gray).
+            fullRangeFormat: Whether the pixel format itself is full range (yuvj*).
+
+        Returns:
+            Whether the range is limited. Untagged YUV is limited, as the codecs' specifications default it;
+            untagged RGB/gray is full range, as Windows takes bitmaps.
+        """
+        return colorRange == 1 or (isYUV and colorRange != 2 and not fullRangeFormat)
+
+    @staticmethod
+    def formatBits(videoFormat: av.VideoFormat) -> int:
+        """Returns the bit depth of a video pixel format.
+
+        Args:
+            videoFormat: The pixel format.
+
+        Returns:
+            The depth of one sample; Bayer formats, whose components report a pseudo-depth, use
+            their name.
+        """
+        if(videoFormat.name.startswith("bayer_")):
+            return 16 if "16" in videoFormat.name else 8
+        return videoFormat.components[0].bits
 
     def frameTimestamps(self) -> list[int]:
         """Returns the frames' presentation timestamps, read from the packets the first time with keyframeInterval.
@@ -803,26 +1322,36 @@ class VideoSource(OpenCVDemosaicSource):
         """The count is the number of distinct timestamps among the video's packets."""
         return len(self.frameTimestamps())
 
-    @staticmethod
-    def frameToImage(videoFrame: av.VideoFrame) -> np.ndarray:
-        """Converts a PyAV frame to an image that our pipeline accepts.
+    def frameToImage(self, videoFrame: av.VideoFrame) -> np.ndarray:
+        """Converts a decoded frame to an image, YUV with the stream's matrix and range.
+
+        Args:
+            videoFrame: The decoded frame.
 
         Returns:
-            The frame as BGR, or as a single channel for gray frames and Bayer mosaics.
+            The frame's Bayer mosaic at its stored depth, if it is one, so it is demosaiced like other mosaics;
+            otherwise the frame converted to full range uint16, as a single channel for gray frames, else BGR.
         """
         if(videoFrame.format.name.startswith("bayer_")):
-            # Kept as stored, so it is demosaiced by our own algorithms rather than PyAV's.
-            outputFormat = videoFrame.format.name
+            image = videoFrame.to_ndarray()
+        elif(self.yuvMatrix is not None):
+            image = videoFrame.reformat(format="bgr48le",
+                                        src_colorspace=self.yuvMatrix,
+                                        src_color_range=1 if self.limitedRange else 2).to_ndarray()
         else:
-            isDeep = videoFrame.format.components[0].bits > 8
-            isGray = videoFrame.format.name.startswith("gray")
-            if(isGray):
-                # Kept as a single channel.
+            # Converted at the source's bit depth and widened exactly, so untagged RGB/gray loads unchanged.
+            isDeep = VideoSource.formatBits(videoFrame.format) > 8
+            if(videoFrame.format.name.startswith("gray")):
                 outputFormat = "gray16le" if isDeep else "gray"
             else:
-                # Everything else (RGB, YUV, palette) is converted to BGR.
                 outputFormat = "bgr48le" if isDeep else "bgr24"
-        return videoFrame.to_ndarray(format=outputFormat)
+            image = videoFrame.to_ndarray(format=outputFormat)
+            if(not isDeep):
+                image = image.astype(np.uint16)*257
+            if(self.limitedRange):
+                scaled = (image.astype(np.float32)/65535*255 - 16)/219
+                image = np.around(np.clip(scaled, 0, 1)*65535).astype(np.uint16)
+        return image
 
     def _decodeFrame(self, index: int) -> av.VideoFrame | None:
         """Decodes the requested frame, decoding as few other frames as possible along the way.
@@ -888,15 +1417,13 @@ class VideoSource(OpenCVDemosaicSource):
         return None
 
     @override
-    def readStored(self, index: int) -> np.ndarray | None:
-        """Read the exact frame requested and return it, performing only minimal decoding.
-
-        Many video formats actually store YUV, but the readStored contract is to return
-        BGR, so we must at least do *some* processing. Bayer video is always preserved as
-        a mosaic.
+    def readStored(self, index: int) -> StoredFrame | None:
+        """Bayer mosaics are returned as stored, and other frames are converted to 16-bit, whatever the stream's depth:
+        gray as a single channel, everything else as BGR.
         """
         if(index == 0 and self.timestamps is None):
             # Decoded in a container of its own, without reading every packet's timestamp, so thumbnails are quick.
+            self.openContainer()
             with av.open(self.path) as container:
                 videoFrame = next(container.decode(video=0), None)
         else:
@@ -904,7 +1431,16 @@ class VideoSource(OpenCVDemosaicSource):
         if(videoFrame is None):
             # No frame found or decoding failed at the desired index.
             return None
-        return VideoSource.frameToImage(videoFrame)
+        return StoredFrame(
+            image=self.frameToImage(videoFrame),
+            linearizeParams=self.linearizeParams,
+            workingSpace=self.workingSpace,
+        )
+
+    @override
+    def _recordedBits(self) -> int | None:
+        self.openContainer()
+        return 8 if self.videoBits <= 8 else None
 
     @override
     def frameSize(self) -> tuple[int, int]:

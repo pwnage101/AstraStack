@@ -9,6 +9,7 @@ else:
     np = lazy("numpy")
     pywt = lazy("pywt")
 import copy
+import math
 from concurrent.futures import wait
 from time import sleep
 from deconvolution import *
@@ -18,6 +19,51 @@ from WorkerPools import CHANNEL_POOL, PROCESS_CONTEXT
 def colorAdjust(C, adjust):
     C *= (adjust/100)*(g.value/100)
     return C
+
+# Steepness of the black level slider's curve, which sets 15% at its middle so the low levels sensors use get most of
+# its travel
+BLACK_LEVEL_CURVE = 5
+# The highest black level estimated from an image; sensors rarely have higher ones
+MAX_AUTO_BLACK_LEVEL = 0.15
+
+def blackLevelFromPosition(position: float) -> float:
+    """Returns the black level set by a position of the logarithmic black level slider.
+
+    Args:
+        position: The slider's position, 0-1.
+
+    Returns:
+        The black level, 0-1: 0 at the start, 0.15 in the middle and 1 at the end.
+    """
+    floor = 2**-BLACK_LEVEL_CURVE
+    return (2**(BLACK_LEVEL_CURVE*(position - 1)) - floor)/(1 - floor)
+
+def positionFromBlackLevel(level: float) -> float:
+    """Returns the position of the logarithmic black level slider that sets a black level.
+
+    Args:
+        level: The black level, 0-1.
+
+    Returns:
+        The slider's position, 0-1.
+    """
+    floor = 2**-BLACK_LEVEL_CURVE
+    return 1 + math.log2(level*(1 - floor) + floor)/BLACK_LEVEL_CURVE
+
+def autoBlackLevel(img: np.ndarray) -> float:
+    """Estimates the black level of linear working data.
+
+    Each channel's black is estimated as the darkest value of a blurred, downsampled copy. One level is applied to
+    every channel, so the lowest channel's is used, which clips none of them.
+
+    Args:
+        img: Linear working data.
+
+    Returns:
+        The black level, 0-1; an estimate is at most MAX_AUTO_BLACK_LEVEL.
+    """
+    small = cv2.GaussianBlur(cv2.resize(img, (100, 100), interpolation=cv2.INTER_LINEAR), (0, 0), 2)
+    return float(np.clip(small.min(), 0, MAX_AUTO_BLACK_LEVEL))
 
 class Process:
 
@@ -41,6 +87,7 @@ class Process:
 
     def __init__(self, stackedImage: np.ndarray) -> None:
         self.stackedImage = cv2.cvtColor(stackedImage, cv2.COLOR_BGR2RGB)
+        self.autoBlackLevel = autoBlackLevel(img=self.stackedImage)
         self.h, self.w = stackedImage.shape[:2]
         self.mask = None
         self.thresh = None
@@ -98,8 +145,8 @@ class Process:
         
     # Calculates the wavelet coefficents for each channel
     def calculateCoefficients(self):
-        # Stretch Function
-        self.stackedImage = np.clip(self.stackedImage, 0, 1)
+        # Stretch Function. Values above white are kept for the Value slider to bring back.
+        self.stackedImage = np.maximum(self.stackedImage, 0)
         if(g.stretchFunction is not Process.STRETCH_NONE):
             gauss = cv2.resize(self.stackedImage, (100, 100), interpolation=cv2.INTER_LINEAR)
             gauss = cv2.cvtColor(gauss, cv2.COLOR_RGB2HLS)
@@ -107,7 +154,7 @@ class Process:
             V = cv2.GaussianBlur(V, (0,0), 2)
             low = V.min()
             self.stackedImage = self.stackedImage - low
-            self.stackedImage = np.clip(self.stackedImage, 0, 1)
+            self.stackedImage = np.maximum(self.stackedImage, 0)
         if(g.stretchFunction == Process.STRETCH_SQRT):
             self.stackedImage = np.ma.sqrt(self.stackedImage)
         elif(g.stretchFunction == Process.STRETCH_CBRT):
@@ -247,7 +294,7 @@ class Process:
         img = self.deringedImage
         
         # Black Level
-        img = (img - (g.blackLevel/255))*(255/max(1, (255-g.blackLevel)))
+        img = ((img - g.blackLevel)/max(1 - g.blackLevel, 1/255)).astype(np.float32, copy=False)
 
         # Decompose
         (R, G, B) = cv2.split(img)
